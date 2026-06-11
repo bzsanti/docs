@@ -12,65 +12,96 @@ This page covers the core conventions for tracing voice applications in LangSmit
 These conventions assume you are exporting traces to LangSmith through one of the supported [tracing setups](/langsmith/observability). For audio rendering and playback in the UI, see [Log multimodal traces](/langsmith/log-multimodal-traces) and [Upload files with traces](/langsmith/upload-files-with-traces).
 </Note>
 
+## Two architectures, two trace shapes
+
+How you build a voice agent determines what the trace looks like. There are two common architectures, and they produce fundamentally different traces.
+
+### Cascade
+
+A cascade chains together separate, single-purpose models: speech-to-text (STT) transcribes the user's audio, a language model (LLM) reasons over the text and decides what to do, and text-to-speech (TTS) synthesizes the reply. Middleware, tool calls, and retrieval steps sit in between.
+
+Because each stage is a discrete model call with a clear input and output, a cascade traces like any other agent pipeline. The trace is a tree of `STT`, `LLM`, `TTS`, tool, and middleware runs, with the pattern repeating as the conversation continues. These runs have meaningful input/output pairs (audio in → transcript out, prompt in → completion out).
+
+### Speech-to-speech (S2S)
+
+A speech-to-speech model (such as the [OpenAI Realtime API](/langsmith/trace-openai-realtime) or [Gemini Live](/langsmith/trace-gemini-live)) processes audio natively and replies with audio over a single persistent connection — typically a WebSocket. There is no STT/LLM/TTS decomposition to trace.
+
+Instead, the model server and your client exchange a stream of **events** over the wire: audio chunks, transcription fragments, tool-call requests, turn boundaries, interruptions, and errors. The natural unit to trace is the **event payload**, not a request/response pair. Each event you record becomes one span whose content is the payload that crossed the wire. Many events carry data flowing in only one direction, so they don't have a paired input *and* output the way an LLM call does.
+
+The rest of this page describes conventions that apply to both architectures. The provider guides cover the event-stream specifics for [OpenAI Realtime](/langsmith/trace-openai-realtime) and [Gemini Live](/langsmith/trace-gemini-live).
+
 ## Core conventions
 
 There are three conventions that make voice traces useful in LangSmith:
 
-1. [**Attach conversation audio to the root run**](#attach-conversation-audio-to-the-root-run) so you can listen to the full interaction.
-2. [**Trace each conversation as a single trace**](#trace-each-conversation-as-a-single-trace) instead of splitting it into per-turn traces.
+1. [**Trace each conversation as a single trace**](#trace-each-conversation-as-a-single-trace) instead of splitting it into multiple traces.
+2. [**Record a single combined audio file**](#record-a-single-combined-audio-file) and attach it to the root run.
 3. [**Mark the trace as audio**](#mark-the-trace-as-audio) with `ls_modality` so it renders and filters as a voice trace.
 
-### Attach conversation audio to the root run
+### Trace each conversation as a single trace
 
-Attach the recorded audio for the full conversation to the root run of the trace. Listening to the actual audio is the fastest way to understand what happened. Transcripts lose information that only audio captures: tone, emotion, talking over each other, long pauses, background noise, and speech recognition errors.
+A conversation is a single interaction, so it should be a single trace, with the individual model calls or events nested underneath one root run that represents the whole conversation.
 
-Attach audio as a file using the [attachments API](/langsmith/upload-files-with-traces). Where possible, attach both:
+Don't split a conversation into multiple traces. If you start a new trace for each exchange, you lose the information that lives *between* exchanges:
 
-- **Input audio** — what the user said.
-- **Output audio** — what the agent said back.
+- **Interruptions** — when the user talks over the agent and the agent stops (barge-in).
+- **Timing and latency** — gaps between speakers, and how long the agent took to respond.
+- **Context** — references back to earlier parts of the conversation.
+- **Conversation-level outcomes** — whether the user's goal was ultimately resolved.
+
+What hangs under the root run depends on your [architecture](#two-architectures-two-trace-shapes). For a cascade, the children are the model calls and middleware:
+
+```text
+realtime_session                  ← root run (whole conversation; combined audio; ls_modality="audio")
+│
+├─ stt                            ← a transcription call
+├─ llm                            ← a model call (may include middleware and tool runs)
+├─ tts                            ← a synthesis call
+└─ ...                            ← the pattern repeats as the conversation continues
+```
+
+For a speech-to-speech agent, the children are the **events** that crossed the socket:
+
+```text
+realtime_session                  ← root run (whole conversation; combined audio; ls_modality="audio")
+│
+├─ input_transcription            ← a fragment of the user's speech transcript
+├─ output_transcription           ← a fragment of the agent's speech transcript
+├─ function_call: get_weather     ← the model requested a tool
+├─ function_response: get_weather ← the tool result heading back to the model
+├─ turn_complete                  ← a turn boundary reported by the server
+└─ interrupted                    ← the server detected user barge-in
+```
+
+<Note>
+A voice agent has no reliable notion of a "turn" — speakers overlap, interrupt, and trail off. Don't group runs into synthetic turns. Trace the real units instead: the model calls in a cascade, or the event payloads in a speech-to-speech stream.
+</Note>
+
+For background on grouping related runs, see [Nest traces](/langsmith/nest-traces). To group several separate sessions for one user, use [Threads](/langsmith/threads).
+
+### Record a single combined audio file
+
+Attach **one** audio file to the root run that contains **both** the user and the agent, recorded from **what was actually played to the client** — not the audio the model generated.
+
+Record at the client. A common approach is a stereo WAV with the user's microphone on one channel and the agent's speech, captured at the speaker, on the other. This matters because the generated audio and the heard audio are not the same thing: network delay, dropped or reordered packets, and barge-in all change what the user actually experiences. A barge-in that cuts the agent off mid-sentence should appear truncated in the recording, because that's what happened. Recording what was played — rather than what was generated but possibly never heard — is what makes the trace faithful to the real interaction.
+
+Attach the file using the [attachments API](/langsmith/upload-files-with-traces):
 
 ```python Python
 from langsmith import traceable
 from langsmith.schemas import Attachment
 
-@traceable(name="voice_conversation")
-def run_conversation(session_id: str, input_audio: bytes, output_audio: bytes):
-    # ... run the voice agent ...
-    return {
-        "input_audio": Attachment(mime_type="audio/wav", data=input_audio),
-        "output_audio": Attachment(mime_type="audio/wav", data=output_audio),
-    }
+@traceable(name="realtime_session", metadata={"ls_modality": "audio"})
+def run_conversation(session_id: str, conversation_audio: bytes):
+    # conversation_audio: a single recording of what was played to the client
+    # (e.g. stereo WAV — user mic on L, agent speech at the speaker on R)
+    ...
+    return {"conversation": Attachment(mime_type="audio/wav", data=conversation_audio)}
 ```
 
 <Tip>
 Audio files can be large. For high-volume production workloads, consider downsampling, using a compressed format (such as MP3 or Opus), or sampling which conversations you record in full. See [redaction and privacy](#redaction-and-privacy) for handling sensitive audio.
 </Tip>
-
-### Trace each conversation as a single trace
-
-A conversation represents a single interaction, so it should be a single trace. Do not break a conversation into one trace per turn.
-
-When you split a conversation into per-turn traces, you lose the information that lives *between* turns:
-
-- **Interruptions** — when the user talks over the agent and the agent stops.
-- **Turn-taking and latency** — gaps between turns, and how long the agent took to respond.
-- **Cross-turn context** — references to earlier parts of the conversation.
-- **Conversation-level outcomes** — whether the user's goal was ultimately resolved.
-
-Instead, model each turn as a child run nested under one root run that represents the whole conversation:
-
-```text
-voice_conversation                ← root run (whole conversation, audio attached, ls_modality="audio")
-├─ turn 1
-│  ├─ speech-to-text
-│  ├─ agent / LLM
-│  └─ text-to-speech
-├─ turn 2
-│  └─ ...
-└─ ...
-```
-
-For background on grouping related runs, see [Nest traces](/langsmith/nest-traces). If you need to group multiple separate sessions for a single user, use [Threads](/langsmith/threads).
 
 ### Mark the trace as audio
 
@@ -80,7 +111,7 @@ Set the `ls_modality` metadata field to `"audio"` on the root run. This flags th
 from langsmith import traceable
 
 @traceable(
-    name="voice_conversation",
+    name="realtime_session",
     metadata={"ls_modality": "audio"},
 )
 def run_conversation(session_id: str):
@@ -98,9 +129,10 @@ Beyond `ls_modality`, attach metadata that helps you filter and segment voice tr
 | Field | Description |
 | --- | --- |
 | `ls_modality` | Set to `"audio"` to mark the trace as voice. |
-| `session_id` / `thread_id` | Group related turns or sessions. |
-| STT / TTS provider | The speech-to-text and text-to-speech providers used. |
-| Voice / language | The voice model and detected language. |
+| `session_id` / `thread_id` | Group related sessions for one user. |
+| `model` | The speech-to-speech model, or the STT/LLM/TTS models in a cascade. |
+| Voice / language | The voice and detected language. |
+| `event_count` / `duration_s` | Roll-up metadata describing the conversation. |
 | Latency | Time-to-first-token and end-to-end response latency. |
 
 ## Redaction and privacy
@@ -108,7 +140,8 @@ Beyond `ls_modality`, attach metadata that helps you filter and segment voice tr
 Conversation audio frequently contains personally identifiable information (PII). Before recording audio in production:
 
 - Review [Mask inputs and outputs](/langsmith/mask-inputs-outputs) to redact sensitive fields.
-- Consider redacting or omitting input/output audio in regulated environments.
+- Scrub binary payloads from recorded events — replace raw audio `bytes` with a placeholder and truncate long strings — so spans stay small and readable.
+- Consider redacting or omitting the conversation audio in regulated environments.
 - Sample which conversations you store in full to reduce data volume and exposure.
 
 ## Next steps

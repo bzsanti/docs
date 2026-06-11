@@ -10,27 +10,27 @@ description: Trace voice agents built on the OpenAI Realtime API in LangSmith.
 
 The [OpenAI Realtime API](https://platform.openai.com/docs/guides/realtime) powers low-latency speech-to-speech voice agents over a persistent WebSocket connection. This guide shows how to capture those interactions as audio traces in LangSmith.
 
-Before you start, read [Voice tracing fundamentals](/langsmith/trace-voice-fundamentals) to understand the three core conventions this guide applies:
+Before you start, read [Voice tracing fundamentals](/langsmith/trace-voice-fundamentals). OpenAI Realtime is a [speech-to-speech](/langsmith/trace-voice-fundamentals#speech-to-speech-s2s) architecture, so this guide applies the conventions for that shape: one conversation is one trace, you trace the **event payloads** that cross the wire (not turns), and you attach a single combined audio recording to the root run with `ls_modality="audio"`.
 
-- Attach conversation audio to the root run.
-- Trace each conversation as a single trace, not one trace per turn.
-- Mark the root run with `ls_modality="audio"`.
+## Why you build the trace yourself
 
-## How it works
+The Realtime API hands you an event stream from a remote service over a WebSocket, so there are no in-process spans to translate. As with [Gemini Live](/langsmith/trace-gemini-live), you observe the event stream and build the trace yourself with the LangSmith SDK.
 
-The Realtime API communicates through a stream of WebSocket events rather than discrete request/response calls. A single conversation can emit a large number of events. To trace it, listen for the key events and map them to runs in a single trace.
+## How events map to LangSmith runs
+
+The Realtime API communicates through a stream of WebSocket events rather than discrete request/response calls. A single conversation can emit a large number of events. Open one trace for the conversation, then record each meaningful event as a child span whose content is the payload that crossed the wire.
 
 | Realtime event | Trace mapping |
 | --- | --- |
-| `session.created` / `session.updated` | Start the root run for the conversation; record session config. |
-| `input_audio_buffer.speech_started` / `speech_stopped` | Capture a user turn; attach input audio. |
-| `conversation.item.input_audio_transcription.completed` | Add the user transcript to the turn. |
-| `response.created` | Start an assistant turn (LLM run). |
-| `response.audio_transcript.done` | Add the assistant transcript. |
-| `response.audio.delta` (output audio) | Attach output audio to the assistant turn. |
-| `response.function_call_arguments.done` | Nest a tool run within the turn. |
-| `response.done` | Close the turn; record token usage and latency. |
+| `session.created` / `session.updated` | Open the root run for the conversation; record session config. |
+| `conversation.item.input_audio_transcription.completed` | A span for the user's transcript (payload → span inputs). |
+| `response.audio_transcript.done` | A span for the agent's transcript (payload → span outputs). |
+| `response.function_call_arguments.done` | A span for the tool call the model requested. |
+| Tool execution | A real nested tool run — unlike Gemini Live, the client runs the tool itself. |
+| `response.done` | Record token usage and latency. |
 | `error` | Record the error on the active run. |
+
+Skip the audio flood: events whose only payload is streamed audio (`response.audio.delta`) are played but not spanned. Scrub everything you do record — replace audio `bytes` with a placeholder and truncate long strings.
 
 ## Installation
 
@@ -40,17 +40,21 @@ pip install langsmith openai
 
 ## Quickstart
 
+<Info>
+**Draft structure for review.** A complete, runnable example and a trace screenshot are still to be added.
+</Info>
+
 This section will walk through a complete example:
 
 1. Set up environment variables (`LANGSMITH_API_KEY`, `OPENAI_API_KEY`).
 2. Open the Realtime WebSocket connection.
-3. Start the root run with `metadata={"ls_modality": "audio"}`.
-4. Map events to nested runs using the table above.
-5. Attach input and output audio to the root run.
+3. Open the root run with `metadata={"ls_modality": "audio"}`.
+4. Record each meaningful event as a child span using the table above, skipping audio-only events.
+5. Attach a single combined audio recording (what was played to the client) to the root run.
 6. View the trace in LangSmith.
 
 <Note>
-Set `ls_modality="audio"` on the root run and attach the full conversation audio there, per the [voice fundamentals](/langsmith/trace-voice-fundamentals).
+Set `ls_modality="audio"` on the root run and attach one combined recording of what was played to the client, per the [voice fundamentals](/langsmith/trace-voice-fundamentals#record-a-single-combined-audio-file).
 </Note>
 
 ## View your trace

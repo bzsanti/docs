@@ -1,58 +1,166 @@
 ---
 title: Trace Gemini Live applications
 sidebarTitle: Gemini Live
-description: Trace voice agents built on the Gemini Live API in LangSmith.
+description: Trace Gemini Live voice agents built with the Google Agent Development Kit (ADK) in LangSmith.
 ---
 
+The [Gemini Live API](https://ai.google.dev/gemini-api/docs/live-api) enables low-latency, bidirectional voice interactions with Gemini models over a persistent WebSocket connection. This guide shows how to trace a Gemini Live voice agent built with the [Google Agent Development Kit (ADK)](https://google.github.io/adk-docs/streaming/) to LangSmith.
+
+Before you start, read [Voice tracing fundamentals](/langsmith/trace-voice-fundamentals). Gemini Live is a [speech-to-speech](/langsmith/trace-voice-fundamentals#speech-to-speech-s2s) architecture, so this guide applies the conventions for that shape: one conversation is one trace, you trace the **event payloads** that cross the wire (not turns), and you attach a single combined audio recording to the root run with `ls_modality="audio"`.
+
+## Why you build the trace yourself
+
+ADK ships standard `gen_ai.*` OpenTelemetry instrumentation for its non-live execution paths (`Runner.run`, `BaseAgent.run_async`, `FunctionTool.run_async`, and so on). But `Runner.run_live` — the entire voice loop — is **not** instrumented. If you wire up OpenTelemetry and expect spans from the live path, you get a single empty root and nothing inside it.
+
+This is the same situation as the [OpenAI Realtime API](/langsmith/trace-openai-realtime): the framework hands you an event stream from a remote service, so you observe that stream and build the trace yourself with the LangSmith SDK. As a rule of thumb across voice frameworks:
+
+- **OpenTelemetry** — the framework runs the pipeline in-process and emits its own spans ([LiveKit](/langsmith/trace-with-livekit), [Pipecat](/langsmith/trace-with-pipecat)). You translate those spans.
+- **SDK** — the framework hands you an event stream from a remote service (OpenAI Realtime, Gemini Live via ADK). You build the trace.
+
+## The ADK Live event model
+
+The biggest conceptual difference from other realtime APIs is that ADK Live has no event `type` tag. Every item yielded by `runner.run_live(...)` is the same class (`google.adk.events.Event`), and **every interesting field is optional**. The "kind" of an event is implicit in *which fields are populated*:
+
+| Populated field | Meaning |
+| --- | --- |
+| `content.parts[*].inline_data` | A chunk of agent audio (PCM16 bytes). The agent's voice arrives as a flood of these. |
+| `input_transcription` | A fragment of the *user's* speech transcript. A final event repeats the full utterance with `finished=True`. |
+| `output_transcription` | A fragment of the *agent's* speech transcript. |
+| `content.parts[*].function_call` | The model requested a tool (name and arguments). |
+| `content.parts[*].function_response` | ADK executed the tool and is returning the result to the model. |
+| `turn_complete` | The server finished its half of the exchange. |
+| `interrupted` | The server detected user barge-in over the agent. Flush your speaker buffer. |
+
+Two consequences shape how you trace these events:
+
+- **Fields can co-occur** on a single event (for example, audio plus a transcription fragment). Classify by checking fields in priority order — `interrupted` > `turn_complete` > transcriptions > function calls — rather than assuming one field per event.
+- **Transcription is opt-in.** You get no transcripts at all unless you enable them in the `RunConfig` (see [Step 1](#step-1-enable-transcription)). The `finished=True` transcription event carries the complete utterance, so there's no need to accumulate fragments client-side.
+
 <Info>
-**Draft structure for review.** Code samples, the final message mapping, and screenshots are placeholders to be filled in.
+Audio rates differ by direction: ADK Live expects 16 kHz PCM16 input and produces 24 kHz output. If your microphone capture isn't 16 kHz, resample it on the send path.
 </Info>
 
-The [Gemini Live API](https://ai.google.dev/gemini-api/docs/live) enables low-latency, bidirectional voice and video interactions with Gemini models over a persistent connection. This guide shows how to capture those interactions as audio traces in LangSmith.
+## How events map to LangSmith runs
 
-Before you start, read [Voice tracing fundamentals](/langsmith/trace-voice-fundamentals) to understand the three core conventions this guide applies:
+One conversation is one trace, and each meaningful event becomes one span:
 
-- Attach conversation audio to the root run.
-- Trace each conversation as a single trace, not one trace per turn.
-- Mark the root run with `ls_modality="audio"`.
+```text
+realtime_session                       ← root run (combined stereo conversation.wav; ls_modality="audio")
+│   metadata: thread_id, model, event_count, duration_s
+│
+├─ input_transcription                 ← user speech fragment (payload → span inputs)
+├─ output_transcription                ← agent speech fragment (payload → span outputs)
+├─ function_call: get_weather          ← the model requested the tool
+├─ function_response: get_weather      ← ADK ran the tool; result heading back
+├─ turn_complete                       ← turn boundary
+└─ interrupted                         ← barge-in
+```
 
-## How it works
+A few conventions specific to ADK Live:
 
-Like other realtime APIs, Gemini Live streams messages over a session connection rather than discrete request/response calls. To trace a conversation, open a single trace when the session starts, then nest each turn (and its tool calls) underneath as the session streams messages.
-
-| Gemini Live message | Trace mapping |
-| --- | --- |
-| Session setup | Start the root run; record session config. |
-| User audio / input transcription | Capture a user turn; attach input audio and transcript. |
-| Model turn / output transcription | Start an assistant turn; attach output audio and transcript. |
-| Tool / function calls | Nest a tool run within the turn. |
-| Usage metadata | Record token counts and latency on the turn. |
-| Interruptions | Capture on the conversation root run. |
+- **Span names are derived, not given.** Because there's no `type` tag, derive the span name from the same field inspection: `interrupted`, `turn_complete`, `input_transcription`, `output_transcription`, `function_call: <name>`, `function_response: <name>`, with `event` as the fallback.
+- **Direction.** Events carrying the user's transcription land in the span's `inputs`; everything the model or server sends back lands in `outputs`.
+- **Skip the audio flood.** Events whose only payload is agent audio are played but never spanned — a few minutes of conversation produces thousands of them. Scrub everything you do record: replace audio `bytes` with a `"<N bytes>"` placeholder and truncate long strings.
+- **Don't synthesize tool runs.** ADK executes the registered Python function *itself* between the `function_call` and `function_response` events — your client never runs the tool. Record those two events as the source of truth and synthesize nothing. (This contrasts with OpenAI Realtime, where the client runs the tool and gets a real nested tool run.)
+- **Root run and audio.** Stamp roll-up metadata (`event_count`, `duration_s`) and any stream error on the root run before finalizing it, and attach one combined recording — see [Record a single combined audio file](/langsmith/trace-voice-fundamentals#record-a-single-combined-audio-file).
 
 ## Installation
 
 ```bash
-pip install langsmith google-genai
+pip install "google-adk>=2.0" google-genai "langsmith>=0.4"
+```
+
+Install `sounddevice` and `numpy` as well if you want to capture local audio and attach the conversation recording.
+
+## Set up your environment
+
+This is the SDK tracing path — there is no OTLP or OpenTelemetry wiring.
+
+```bash
+export LANGSMITH_API_KEY=...
+export LANGSMITH_TRACING=true
+export LANGSMITH_PROJECT=my-voice-app
+export GOOGLE_API_KEY=...
 ```
 
 ## Quickstart
 
-This section will walk through a complete example:
+### Step 1: Enable transcription
 
-1. Set up environment variables (`LANGSMITH_API_KEY`, `GOOGLE_API_KEY`).
-2. Open the Gemini Live session.
-3. Start the root run with `metadata={"ls_modality": "audio"}`.
-4. Map session messages to nested runs using the table above.
-5. Attach input and output audio to the root run.
-6. View the trace in LangSmith.
+Enable input and output transcription in the `RunConfig`, or there is nothing useful to trace:
 
-<Note>
-Set `ls_modality="audio"` on the root run and attach the full conversation audio there, per the [voice fundamentals](/langsmith/trace-voice-fundamentals).
-</Note>
+```python
+from google.adk.agents.run_config import RunConfig, StreamingMode
+from google.genai import types as genai_types
+
+run_config = RunConfig(
+    response_modalities=["AUDIO"],
+    streaming_mode=StreamingMode.BIDI,
+    input_audio_transcription=genai_types.AudioTranscriptionConfig(),
+    output_audio_transcription=genai_types.AudioTranscriptionConfig(),
+)
+```
+
+### Step 2: Open the conversation root run
+
+Start a root run for the whole conversation with `metadata={"ls_modality": "audio"}`, following the [single-trace convention](/langsmith/trace-voice-fundamentals#trace-each-conversation-as-a-single-trace). Keep this run open for the lifetime of the session and finalize it when the session ends.
+
+### Step 3: Wrap each event in a span, skipping the audio flood
+
+Factor the "should this event get a span?" decision into one place. Audio-only events are played but not traced; everything else opens a child span named after the event:
+
+```python
+from contextlib import nullcontext
+
+def event_context(session, event):
+    """Return a span for one event, or a no-op for the agent-audio flood."""
+    if event.is_audio_only:
+        return nullcontext()
+    return session.event_span(
+        event.raw, session.now(), name=event.label, inbound=event.is_inbound
+    )
+```
+
+Wrap all event handling in that context. Play audio chunks as they arrive, flush the speaker on barge-in, and record the final (not fragment) transcripts:
+
+```python
+async for raw_event in runner.run_live(
+    user_id=USER_ID,
+    session_id=adk_session.id,
+    live_request_queue=queue,
+    run_config=run_config,
+):
+    event = LiveEvent(raw_event)
+    with event_context(session, event):
+        if event.interrupted:
+            speaker.clear()                      # barge-in: flush agent audio
+        for chunk in event.audio_chunks:
+            speaker.write(chunk)                 # played, not spanned
+        if event.final_user_transcript:
+            print("user :", event.final_user_transcript)
+        if event.final_agent_transcript:
+            print("agent:", event.final_agent_transcript)
+```
+
+A small `LiveEvent` wrapper around the raw event keeps this loop declarative. Expose readable properties — `audio_chunks`, `final_user_transcript`, `final_agent_transcript`, `is_audio_only`, `label`, `is_inbound` — so the run loop isn't a nest of `if event.content and event.content.parts and ...` checks.
+
+### Step 4: Handle failure and finalize
+
+Wrap the consume loop so that a stream failure is stamped on the root run (`session.run.error = f"{type(exc).__name__}: {exc}"`) *and* triggers teardown — a dead `run_live` generator otherwise hangs the app silently. Finalize the session in a `finally` block so the root run always closes.
+
+### Gotchas
+
+- **No transcription configs means empty-looking traces.** This is the most common failure mode. Both `input_audio_transcription` and `output_audio_transcription` must be set on the `RunConfig`.
+- **Don't accumulate transcript fragments.** Use the `finished=True` event's full text; fragments are only for live UI display.
+- **Don't span audio-only events.** A few minutes of conversation produces thousands of them.
+- **Fields co-occur.** Classify by priority, not by assuming one field per event.
+- **Tools run inside ADK.** Don't synthesize your own tool runs — you'd double-count what `function_call` and `function_response` already record.
+- **Resample the mic** if your capture isn't 16 kHz (ADK input is 16 kHz, output is 24 kHz).
+- **Mute ADK's startup noise** for a console UI: `logging.getLogger("google_adk").setLevel(logging.ERROR)` suppresses the experimental-feature warning for `run_live` and the MCP-not-installed line.
 
 ## View your trace
 
-_Screenshot of a Gemini Live conversation trace with audio playback to be added._
+Open your project in [LangSmith](https://smith.langchain.com) and filter for voice traces (`ls_modality="audio"`). Each conversation appears as a single trace whose child spans are the events that crossed the wire, with the combined audio recording attached to the root run.
 
 ## Next steps
 
